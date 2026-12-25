@@ -1,0 +1,228 @@
+#!/usr/bin/env bash
+# iforevents: manage a self-hosted IForevents install.
+#
+#   iforevents update            move to the newest release
+#   iforevents update 1.4.0      move to (or back to) a given release
+#   iforevents version           running version and newest available
+#   iforevents status            containers and health
+#   iforevents logs [service]    follow the logs (api, dashboard, ...)
+#   iforevents restart           restart every service
+#
+# `update` never builds anything: it downloads the compose files of the
+# release, pulls the prebuilt images from GHCR, recreates only the
+# containers whose image changed and waits until they are healthy. The api
+# runs its database migrations on start. Data volumes are never touched.
+#
+# The install directory is, in order: $IFOREVENTS_DIR, the current directory
+# when it holds an IForevents docker-compose.yml, or the install this script
+# lives in (install.sh links /usr/local/bin/iforevents to
+# <install>/scripts/iforevents, so `update` keeps the command current too).
+set -euo pipefail
+
+REPO="innovafour/iforevents-selfhosted"
+RAW="https://raw.githubusercontent.com/${REPO}"
+SELF="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")"
+SELF_DIR="$(cd "$(dirname "$SELF")/.." 2>/dev/null && pwd || true)"
+WORK=""
+trap '[ -n "$WORK" ] && rm -rf "$WORK"' EXIT
+
+say()  { printf '\033[1m==>\033[0m %s\n' "$*"; }
+warn() { printf '\033[33mwarning:\033[0m %s\n' "$*" >&2; }
+die()  { printf '\033[31merror:\033[0m %s\n' "$*" >&2; exit 1; }
+
+is_install_dir() { [ -f "$1/docker-compose.yml" ] && grep -q 'iforevents-api' "$1/docker-compose.yml"; }
+
+find_dir() {
+  if [ -n "${IFOREVENTS_DIR:-}" ]; then
+    is_install_dir "$IFOREVENTS_DIR" || die "IFOREVENTS_DIR=$IFOREVENTS_DIR has no IForevents docker-compose.yml"
+    echo "$IFOREVENTS_DIR"
+  elif is_install_dir "$PWD"; then
+    echo "$PWD"
+  elif [ -n "$SELF_DIR" ] && is_install_dir "$SELF_DIR"; then
+    echo "$SELF_DIR"
+  else
+    die "no IForevents install found. Run this inside the install directory or set IFOREVENTS_DIR."
+  fi
+}
+
+need() { command -v "$1" >/dev/null 2>&1 || die "$1 is required"; }
+
+# Read KEY from .env (last value wins, quotes stripped).
+env_get() {
+  [ -f .env ] || return 0
+  sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" .env | tail -1 | sed -e 's/^["'\'']//' -e 's/["'\'']$//'
+}
+
+# Write KEY=VALUE into .env, replacing an existing line.
+env_set() {
+  touch .env
+  if grep -qE "^[[:space:]]*$1[[:space:]]*=" .env; then
+    local tmp; tmp="$(mktemp)"
+    awk -v k="$1" -v v="$2" '
+      $0 ~ "^[[:space:]]*" k "[[:space:]]*=" { print k "=" v; next } { print }
+    ' .env > "$tmp" && cat "$tmp" > .env && rm -f "$tmp"
+  else
+    [ -s .env ] && [ "$(tail -c1 .env)" != "" ] && echo >> .env
+    echo "$1=$2" >> .env
+  fi
+}
+
+# The compose command for this install: honors COMPOSE_FILE from .env, and
+# adds the Caddy overlay when it is in use (overlay file present and DOMAIN
+# set) so `update` recreates the proxy too.
+compose() {
+  local files=()
+  if [ -z "$(env_get COMPOSE_FILE)" ] && [ -z "${COMPOSE_FILE:-}" ]; then
+    files=(-f docker-compose.yml)
+    if [ -f docker-compose.caddy.yml ] && [ -n "$(env_get DOMAIN)" ]; then
+      files+=(-f docker-compose.caddy.yml)
+    fi
+    [ -f docker-compose.override.yml ] && files+=(-f docker-compose.override.yml)
+  fi
+  docker compose "${files[@]}" "$@"
+}
+
+latest_version() {
+  local url
+  url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")" \
+    || die "could not reach github.com to find the newest release"
+  url="${url##*/tag/v}"
+  [[ "$url" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || die "could not read the newest release from GitHub"
+  echo "$url"
+}
+
+# Version of the running api image, or of the compose default.
+current_version() {
+  local id tag
+  id="$(compose ps -q api 2>/dev/null | head -1 || true)"
+  if [ -n "$id" ]; then
+    tag="$(docker inspect -f '{{.Config.Image}}' "$id" 2>/dev/null || true)"
+    tag="${tag##*:}"
+    [ -n "$tag" ] && { echo "$tag"; return; }
+  fi
+  local pinned; pinned="$(env_get IFOREVENTS_VERSION)"
+  if [ -n "$pinned" ]; then echo "$pinned"; return; fi
+  sed -n 's/.*iforevents-api:\${IFOREVENTS_VERSION:-\([^}]*\)}.*/\1/p' docker-compose.yml | head -1
+}
+
+fetch() { # fetch <ref> <path> <dest>
+  curl -fsSL --retry 3 "${RAW}/$1/$2" -o "$3"
+}
+
+wait_healthy() {
+  local deadline=$(( $(date +%s) + ${IFOREVENTS_UPDATE_TIMEOUT:-300} ))
+  local svc id state
+  for svc in api dashboard; do
+    while :; do
+      id="$(compose ps -q "$svc" 2>/dev/null | head -1)"
+      state=missing
+      [ -n "$id" ] && state="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$id" 2>/dev/null || echo missing)"
+      case "$state" in
+        healthy|running) say "$svc is $state"; break ;;
+        exited|dead) return 1 ;;
+      esac
+      [ "$(date +%s)" -ge "$deadline" ] && return 1
+      sleep 3
+    done
+  done
+}
+
+cmd_update() {
+  need docker; need curl
+  docker compose version >/dev/null 2>&1 || die "Docker Compose v2 is required (docker compose)"
+  local dir; dir="$(find_dir)"; cd "$dir"
+
+  local target="${1:-}"
+  target="${target#v}"
+  if [ -z "$target" ] || [ "$target" = "latest" ]; then
+    say "Looking up the newest release"
+    target="$(latest_version)"
+  fi
+  [[ "$target" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || die "not a version: $target (expected X.Y.Z)"
+
+  local from; from="$(current_version || true)"
+  say "Install: $dir"
+  say "Updating ${from:-unknown} -> $target"
+
+  # 1. Compose files of that release. Local edits are kept in a backup;
+  #    put lasting changes in .env or docker-compose.override.yml instead.
+  WORK="$(mktemp -d)"; local tmp="$WORK"
+  # IFOREVENTS_REF (a branch or commit) is for testing unreleased files.
+  local ref="${IFOREVENTS_REF:-v$target}"
+  if ! fetch "$ref" docker-compose.yml "$tmp/docker-compose.yml" 2>/dev/null; then
+    die "release v$target not found in ${REPO}"
+  fi
+  fetch "$ref" clickhouse/iforevents.xml "$tmp/iforevents.xml" || die "could not download clickhouse/iforevents.xml"
+  local stamp; stamp="${from:-previous}-$(date +%Y%m%d%H%M%S)"
+  replace() { # replace <new> <dest>; the old file is kept in .backup/
+    if [ -f "$2" ] && ! cmp -s "$1" "$2"; then
+      mkdir -p .backup && cp -p "$2" ".backup/$(basename "$2").$stamp"
+    fi
+    mkdir -p "$(dirname "$2")"
+    cp "$1" "$2"
+  }
+  replace "$tmp/docker-compose.yml" docker-compose.yml
+  chmod 0644 "$tmp/iforevents.xml"
+  replace "$tmp/iforevents.xml" clickhouse/iforevents.xml
+  if fetch "$ref" scripts/iforevents "$tmp/iforevents" 2>/dev/null; then
+    chmod 0755 "$tmp/iforevents"
+    mkdir -p scripts
+    # Atomic rename: the copy of this script that is running keeps working.
+    cp "$tmp/iforevents" scripts/.iforevents.new && mv -f scripts/.iforevents.new scripts/iforevents
+  fi
+  if [ -f docker-compose.caddy.yml ]; then
+    fetch "$ref" docker-compose.caddy.yml "$tmp/caddy.yml" && replace "$tmp/caddy.yml" docker-compose.caddy.yml
+    fetch "$ref" Caddyfile "$tmp/Caddyfile" && replace "$tmp/Caddyfile" Caddyfile
+  fi
+  if [ -d .backup ] && ls .backup/*."$stamp" >/dev/null 2>&1; then
+    say "Previous compose files kept in .backup/ (edits belong in .env or docker-compose.override.yml)"
+  fi
+
+  # 2. Pin the version in .env, so a later `docker compose up -d` keeps it.
+  env_set IFOREVENTS_VERSION "$target"
+
+  # 3. Download the prebuilt images, then recreate what changed.
+  say "Pulling images"
+  compose pull --quiet
+  say "Restarting (database migrations run when the api starts)"
+  compose up -d --remove-orphans
+
+  # 4. Health.
+  if wait_healthy; then
+    # Free the disk taken by the images of the previous version.
+    if [ -n "$from" ] && [ "$from" != "$target" ]; then
+      docker image rm "ghcr.io/innovafour/iforevents-api:$from" "ghcr.io/innovafour/iforevents-dashboard:$from" >/dev/null 2>&1 || true
+    fi
+    say "IForevents $target is running."
+    if [ -n "$from" ] && [ "$from" != "$target" ]; then
+      echo "    Release notes: https://github.com/${REPO}/releases/tag/v$target"
+    fi
+  else
+    compose ps || true
+    echo "--- api logs ---"; compose logs --no-color --tail=60 api || true
+    die "the services did not become healthy. Your data is untouched. To go back: iforevents update ${from:-<previous version>}"
+  fi
+
+}
+
+cmd_version() {
+  local dir; dir="$(find_dir)"; cd "$dir"
+  echo "running: $(current_version || echo unknown)"
+  echo "newest:  $(latest_version)"
+}
+
+cmd_status()  { local d; d="$(find_dir)"; cd "$d"; compose ps; }
+cmd_logs()    { local d; d="$(find_dir)"; cd "$d"; compose logs -f --tail=100 "$@"; }
+cmd_restart() { local d; d="$(find_dir)"; cd "$d"; compose restart "$@"; }
+
+usage() { sed -n '2,10p' "$SELF" | sed 's/^# \{0,1\}//'; }
+
+case "${1:-help}" in
+  update|upgrade) shift; cmd_update "$@" ;;
+  version|--version|-v) cmd_version ;;
+  status|ps) cmd_status ;;
+  logs) shift; cmd_logs "$@" ;;
+  restart) shift; cmd_restart "$@" ;;
+  help|--help|-h) usage ;;
+  *) usage; exit 1 ;;
+esac

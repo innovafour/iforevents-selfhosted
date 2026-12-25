@@ -17,14 +17,26 @@ steady traffic: 2 CPUs, 4 GB RAM, 20 GB disk, more as events pile up
 (ClickHouse is capped at 60% of RAM by `clickhouse/iforevents.xml`, so it
 shares a small host politely).
 
+One command, on a server with Docker:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/innovafour/iforevents-selfhosted/main/install.sh | bash
+```
+
+It installs into `/opt/iforevents` (`~/iforevents` when not root), starts
+the newest release and adds the `iforevents` command, which later updates
+the install in one step (see [Upgrade](#upgrade)). Run inside an existing
+install directory, the same line keeps your data and `.env` and only moves
+it to the newest release.
+
+Or by hand:
+
 ```bash
 mkdir iforevents && cd iforevents
 curl -fsSLO https://raw.githubusercontent.com/innovafour/iforevents-selfhosted/main/docker-compose.yml
 curl -fsSLO --create-dirs --output-dir clickhouse https://raw.githubusercontent.com/innovafour/iforevents-selfhosted/main/clickhouse/iforevents.xml
 docker compose up -d
 ```
-
-Or clone the repository and run `docker compose up -d` inside it.
 
 Then open http://localhost:8010. The first visit asks for the admin account
 (name, e-mail, password, organization). That form appears once: afterwards
@@ -114,15 +126,40 @@ host to `8000`), and put the proxy's address in `TRUSTED_PROXY_CIDRS`.
 ## Upgrade
 
 ```bash
+iforevents update
+```
+
+That is the whole upgrade. It looks up the newest release, downloads its
+compose files, pulls the prebuilt images (nothing is built on your server),
+recreates only the containers whose image changed and waits until the api
+and the dashboard are healthy. The api runs its database migrations on
+start; your volumes and `.env` are kept. Other forms:
+
+| Command | Does |
+|---|---|
+| `iforevents update 1.4.0` | Move to a given release (also to go back to a previous one) |
+| `iforevents version` | Running version and newest release |
+| `iforevents status` | Containers and their health |
+| `iforevents logs api` | Follow one service's logs |
+
+`update` pins the version as `IFOREVENTS_VERSION` in `.env`, keeps the
+replaced compose files in `.backup/`, and includes the Caddy overlay when
+you use it. Changes of your own belong in `.env` or in a
+`docker-compose.override.yml`, which survive every update.
+
+Installed by hand, without the command? Run the install line above inside
+the install directory once: it adds `iforevents` and updates. Or upgrade
+with Compose alone:
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/innovafour/iforevents-selfhosted/main/docker-compose.yml
 docker compose pull
 docker compose up -d
 ```
 
 Releases and their notes: https://github.com/innovafour/iforevents-selfhosted/releases.
 Image tags follow the release (`1.4.2`, `1.4`, `1`, `latest`); both images
-of one release are tested together, so upgrade them together. The compose
-file defaults to the newest release it was tested with; `IFOREVENTS_VERSION`
-in `.env` moves it (`latest` follows the newest stable release).
+of one release are tested together, so upgrade them together.
 
 ## Back up
 
