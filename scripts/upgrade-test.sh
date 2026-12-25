@@ -45,9 +45,11 @@ DOCKER_SUBNET=${DOCKER_SUBNET:-172.31.0.0/16}
 ENV
 # Optional extra compose settings for the test host (e.g. lower ulimits).
 [ -n "${UPGRADE_TEST_OVERRIDE:-}" ] && cp "$UPGRADE_TEST_OVERRIDE" docker-compose.override.yml
-docker compose up -d --wait --wait-timeout 300
+IFOREVENTS_VERSION="$FROM_VERSION" docker compose up -d --wait --wait-timeout 300
 
 step "store data on ${FROM_VERSION}"
+running=$(docker inspect -f '{{.Config.Image}}' "$(docker compose ps -q api)")
+[ "${running##*:}" = "$FROM_VERSION" ] || { echo "expected ${FROM_VERSION}, running $running" >&2; exit 1; }
 REG=$(curl -fsS -X POST "${API}/v1/auth/register" -H 'Content-Type: application/json' \
   -d '{"full_name":"Upgrade","email":"admin@upgrade.test","password":"Upgrade-Test-Passw0rd!","organization_name":"Upgrade Org"}')
 TOKEN=$(echo "$REG" | jq -r .token.token)

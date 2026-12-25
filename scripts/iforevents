@@ -180,6 +180,8 @@ cmd_update() {
 
   # 2. Pin the version in .env, so a later `docker compose up -d` keeps it.
   env_set IFOREVENTS_VERSION "$target"
+  # A value exported in the shell would win over .env; use the target.
+  export IFOREVENTS_VERSION="$target"
 
   # 3. Download the prebuilt images, then recreate what changed.
   say "Pulling images"
