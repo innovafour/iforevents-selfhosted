@@ -169,6 +169,19 @@ jobs:
         env:
           IFOREVENTS_VERSION: ${{ env.VERSION }}
 
+      - name: Upgrade test from the previous release (iforevents update)
+        if: steps.images.outputs.ready == 'true' && steps.existing.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IFOREVENTS_VERSION: ${{ env.VERSION }}
+          IFOREVENTS_REF: ${{ github.sha }}
+        run: |
+          FROM_VERSION=$(gh release view --json tagName --jq .tagName 2>/dev/null | sed 's/^v//' || true)
+          if [ -z "$FROM_VERSION" ] || [ "$FROM_VERSION" = "$VERSION" ]; then
+            echo "no previous release to upgrade from"; exit 0
+          fi
+          FROM_VERSION="$FROM_VERSION" scripts/upgrade-test.sh
+
       - name: Publish the release
         if: steps.images.outputs.ready == 'true' && steps.existing.outputs.exists == 'false'
         env:
@@ -195,10 +208,16 @@ jobs:
           ## Upgrade
 
           \`\`\`bash
-          IFOREVENTS_VERSION=${VERSION} docker compose pull && IFOREVENTS_VERSION=${VERSION} docker compose up -d
+          iforevents update ${VERSION}
           \`\`\`
 
-          or set \`IFOREVENTS_VERSION=${VERSION}\` in \`.env\`. The install test passed on a fresh \`docker compose up -d\` with these images.
+          No \`iforevents\` command yet? Run this once inside the install directory; it adds the command and upgrades:
+
+          \`\`\`bash
+          curl -fsSL https://raw.githubusercontent.com/innovafour/iforevents-selfhosted/main/install.sh | bash
+          \`\`\`
+
+          The install test (fresh \`docker compose up -d\`) and the upgrade test from the previous release passed with these images.
           NOTES
           case "$VERSION" in
             *-*) gh release create "v${VERSION}" --title "IForevents ${VERSION}" --notes-file notes.md --prerelease ;;
